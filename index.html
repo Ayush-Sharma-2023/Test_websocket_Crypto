@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ETH Options Dashboard</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+  </head>
+  <body class="bg-gray-900 text-white font-mono">
+    <div class="container mx-auto p-4">
+      <h1 class="text-2xl font-bold mb-4">📊 ETH Options Dashboard</h1>
+
+      <!-- Spot Price -->
+      <div class="mb-6 p-4 bg-gray-800 rounded-lg shadow">
+        <h2 class="text-xl font-semibold">ETH Spot (Perpetual) </h2>
+        <p id="spotPrice" class="text-green-400 text-lg">Loading...</p>
+      </div>
+
+      <!-- Options Table -->
+      <div>
+        <h2 class="text-xl font-semibold mb-2">Options Orderbook</h2>
+        <table class="min-w-full bg-gray-800 rounded-lg shadow overflow-hidden">
+          <thead>
+            <tr class="bg-gray-700">
+              <th class="px-4 py-2">Strike</th>
+              <th class="px-4 py-2">Call Bid</th>
+              <th class="px-4 py-2">Call Ask</th>
+              <th class="px-4 py-2">Put Bid</th>
+              <th class="px-4 py-2">Put Ask</th>
+              <th class="px-4 py-2">Conversion Profit</th>
+              <th class="px-4 py-2">Reversion Profit</th>
+            </tr>
+          </thead>
+          <tbody id="optionsTable" class="text-center"></tbody>
+        </table>
+      </div>
+    </div>
+<script>
+const ws = new WebSocket("wss://socket.india.delta.exchange");
+
+let optionSubscribed = false;
+const orderbooks = {}; // symbol → { buy, sell }
+const bestOptions = {}; // strike → { C: {bid, ask}, P: {bid, ask} }
+
+let spotBid = null;
+let spotAsk = null;
+
+// Subscribe on open
+ws.onopen = () => {
+  console.log("✅ WebSocket connected");
+
+  // Spot ticker
+  ws.send(JSON.stringify({
+    type: "subscribe",
+    payload: { channels: [{ name: "v2/ticker", symbols: ["ETHUSD"] }] }
+  }));
+
+  // Spot orderbook
+  ws.send(JSON.stringify({
+    type: "subscribe",
+    payload: { channels: [{ name: "l2_orderbook", symbols: ["ETHUSD"] }] }
+  }));
+};
+
+// Generate option symbols
+function generateEthOptionSymbols(spot) {
+  // const atmStrike = Math.round(spot / 20) * 20;
+  const atmStrike = Math.round(spot / 100) * 100;
+  const strikes = Array.from({ length: 9 }, (_, i) => atmStrike + (i - 4) * 100);
+
+  // const expiryDate = new Date(Date.now() + 12 * 60 * 60 * 1000);
+  // const dd = String(expiryDate.getUTCDate()).padStart(2, "0");
+  // const mm = String(expiryDate.getUTCMonth() + 1).padStart(2, "0");
+  // const yy = String(expiryDate.getUTCFullYear()).slice(-2);
+  // const expiry = `${dd}${mm}${yy}`;
+  // Get today's date
+const now = new Date();
+
+// Jump to the first day of next month
+let expiryDate = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1));
+
+// Step back one day → last day of current month
+expiryDate.setUTCDate(expiryDate.getUTCDate() - 1);
+
+// Keep moving back until it's Friday (getUTCDay() === 5)
+while (expiryDate.getUTCDay() !== 5) {
+  expiryDate.setUTCDate(expiryDate.getUTCDate() - 1);
+}
+
+// Format as DDMMYY
+const dd = String(expiryDate.getUTCDate()).padStart(2, "0");
+const mm = String(expiryDate.getUTCMonth() + 1).padStart(2, "0");
+const yy = String(expiryDate.getUTCFullYear()).slice(-2);
+const expiry = `${dd}${mm}${yy}`;
+
+console.log(expiry); // e.g. "270925" if last Friday is 27 Sep 2025
+
+
+  const optionSymbols = [];
+  for (const strike of strikes) {
+    optionSymbols.push(`C-ETH-${strike}-${expiry}`);
+    optionSymbols.push(`P-ETH-${strike}-${expiry}`);
+  }
+  return optionSymbols;
+}
+
+// Update orderbook
+function updateOrderbook(book, data) {
+  if ("buy" in data && "sell" in data) {
+    book.buy = data.buy.sort((a,b) => parseFloat(b.limit_price) - parseFloat(a.limit_price));
+    book.sell = data.sell.sort((a,b) => parseFloat(a.limit_price) - parseFloat(b.limit_price));
+  }
+
+  if ("delta" in data) {
+    const delta = data.delta;
+    for (const side of ["buy", "sell"]) {
+      for (const change of delta[side] || []) {
+        const price = change.limit_price;
+        if (!price) continue;
+        book[side] = book[side].filter(o => o.limit_price !== price);
+        if (parseFloat(change.size || 0) > 0) book[side].push(change);
+      }
+      book[side].sort((a,b) =>
+        side === "buy"
+          ? parseFloat(b.limit_price) - parseFloat(a.limit_price)
+          : parseFloat(a.limit_price) - parseFloat(b.limit_price)
+      );
+    }
+  }
+}
+
+// Render table
+function renderOptionsTable() {
+  const tbody = document.getElementById("optionsTable");
+  tbody.innerHTML = "";
+
+  Object.keys(bestOptions)
+    .sort((a,b)=>a-b)
+    .forEach(strike => {
+      const data = bestOptions[strike];
+
+      let convProfit = "-";
+      let revProfit = "-";
+
+      if (data.C && data.P && spotAsk !== null && spotBid !== null) {
+        // Conversion: buy spot at ask, sell call at bid, buy put at ask
+        convProfit = (data.C.bid - data.P.ask - (spotAsk - parseFloat(strike))).toFixed(2);
+
+        // Reversion: sell spot at bid, buy call at ask, sell put at bid
+        revProfit = ( data.P.bid- data.C.ask  - ( parseFloat(strike) - spotBid )).toFixed(2);
+        // console.log(spotAsk)
+        // console.log(spotBid)
+      }
+
+      const convClass = convProfit !== "-" && parseFloat(convProfit) >= 0 ? "text-green-400" : "text-red-400";
+      const revClass = revProfit !== "-" && parseFloat(revProfit) >= 0 ? "text-green-400" : "text-red-400";
+
+      tbody.innerHTML += `
+        <tr class="border-t border-gray-700">
+          <td class="px-4 py-2">${strike}</td>
+          <td class="px-4 py-2">${data.C?.bid ?? "-"}</td>
+          <td class="px-4 py-2">${data.C?.ask ?? "-"}</td>
+          <td class="px-4 py-2">${data.P?.bid ?? "-"}</td>
+          <td class="px-4 py-2">${data.P?.ask ?? "-"}</td>
+          <td class="px-4 py-2 ${convClass}">${convProfit}</td>
+          <td class="px-4 py-2 ${revClass}">${revProfit}</td>
+        </tr>
+      `;
+    });
+}
+
+// Handle messages
+ws.onmessage = (event) => {
+  let data;
+  try { data = JSON.parse(event.data); } catch { return; }
+
+  // Spot ticker
+  if (data.symbol === "ETHUSD" && "mark_price" in data) {
+    document.getElementById("spotPrice").textContent = data.mark_price;
+
+    if (!optionSubscribed) {
+      const optionSymbols = generateEthOptionSymbols(parseFloat(data.mark_price));
+      ws.send(JSON.stringify({
+        type: "subscribe",
+        payload: {
+          channels: [
+            { name: "v2/ticker", symbols: optionSymbols },
+            { name: "l2_orderbook", symbols: optionSymbols }
+          ]
+        }
+      }));
+      optionSubscribed = true;
+    }
+  }
+
+  // Spot orderbook first
+  else if (data.type === "l2_orderbook" && data.symbol === "ETHUSD") {
+    if (!orderbooks["ETHUSD"]) orderbooks["ETHUSD"] = { buy: [], sell: [] };
+    updateOrderbook(orderbooks["ETHUSD"], data);
+
+    const bids = orderbooks["ETHUSD"].buy;
+    const asks = orderbooks["ETHUSD"].sell;
+
+    if (bids.length) spotBid = parseFloat(bids[0].limit_price);
+    if (asks.length) spotAsk = parseFloat(asks[0].limit_price);
+
+    document.getElementById("spotPrice").textContent = spotAsk ?? "Loading...";
+  }
+
+  // Option orderbooks
+  else if (data.type === "l2_orderbook") {
+    const symbol = data.symbol;
+    if (!orderbooks[symbol]) orderbooks[symbol] = { buy: [], sell: [] };
+
+    updateOrderbook(orderbooks[symbol], data);
+    const bids = orderbooks[symbol].buy;
+    const asks = orderbooks[symbol].sell;
+
+    if (bids.length && asks.length) {
+      const bestBid = bids[0];
+      const bestAsk = asks[0];
+
+      const parts = symbol.split("-");
+      const type = parts[0]; // 'C' or 'P'
+      const strike = parts[2];
+
+      if (!bestOptions[strike]) bestOptions[strike] = {};
+      bestOptions[strike][type] = {
+        bid: parseFloat(bestBid.limit_price),
+        ask: parseFloat(bestAsk.limit_price)
+      };
+
+      renderOptionsTable();
+    }
+  }
+};
+</script>
+
+  </body>
+</html>
